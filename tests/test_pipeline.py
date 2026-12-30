@@ -1,9 +1,12 @@
+from datetime import timedelta
+
 from sqlalchemy import func, select
 
 from app.db import create_db_engine, create_session_factory, init_db
-from app.models import Company, Run, RunLog, Signal, Verdict
+from app.models import Company, Run, RunLog, Signal, Verdict, utcnow
 from app.pipeline import (
     RunAlreadyInProgressError,
+    create_run_record,
     recover_stale_runs,
     release_run_lock,
     run_pipeline,
@@ -247,18 +250,33 @@ def test_overlapping_run_rejected_when_lock_held() -> None:
 def test_recovers_stuck_processing_rows_and_stale_runs() -> None:
     sf = _make_session_factory()
     with sf() as session:
-        session.add(Run(id="stale-run-1", status="running"))
+        session.add(
+            Run(
+                id="active-recent-run",
+                status="running",
+                started_at=utcnow() - timedelta(minutes=10),
+            )
+        )
+        session.add(
+            Run(
+                id="stale-run-1",
+                status="running",
+                started_at=utcnow() - timedelta(minutes=45),
+            )
+        )
         session.commit()
 
-    recovered = recover_stale_runs(sf)
+    recovered = recover_stale_runs(sf, max_age_minutes=30)
     assert recovered == 1
 
     with sf() as session:
+        recent = session.get(Run, "active-recent-run")
         stale = session.get(Run, "stale-run-1")
+        assert recent is not None and recent.status == "running"
         assert stale is not None
         assert stale.status == "failed"
         assert stale.finished_at is not None
-        assert "restart" in (stale.error or "").lower()
+        assert "30 minutes" in (stale.error or "")
 
     ws = FakeWorksheet(
         [["Stuck Co", "https://stuck.example.com", "Processing", "", "", "", "", ""]]
@@ -272,6 +290,29 @@ def test_recovers_stuck_processing_rows_and_stale_runs() -> None:
     assert summary.processed == 1
     assert summary.succeeded == 1
     assert ws.rows[1][2] == "Done"
+
+
+def test_run_pipeline_claims_queued_run_id() -> None:
+    sf = _make_session_factory()
+    queued_id = create_run_record(sf, status="queued")
+    ws = FakeWorksheet([["Claimed Co", "https://claimed.example.com", "", "", "", "", "", ""]])
+
+    summary = run_pipeline(
+        session_factory=sf,
+        worksheet=ws,
+        collect_fn=_ok_signals,
+        judge_fn=_ok_judge,
+        run_id=queued_id,
+    )
+    assert summary.run_id == queued_id
+    assert summary.status == "completed"
+    assert summary.succeeded == 1
+
+    with sf() as session:
+        row = session.get(Run, queued_id)
+        assert row is not None
+        assert row.status == "completed"
+        assert row.succeeded == 1
 
 
 def test_max_companies_caps_processed_rows() -> None:

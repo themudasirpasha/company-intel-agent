@@ -1,4 +1,8 @@
-"""FastAPI service exposing the company intelligence agent pipeline and UI."""
+"""FastAPI dashboard and trigger service.
+
+Pipeline execution (including Playwright Chromium) runs in GitHub Actions so
+Render free tier (512 MB RAM) only serves the lightweight web UI and API.
+"""
 
 from __future__ import annotations
 
@@ -12,8 +16,8 @@ from contextlib import asynccontextmanager, suppress
 from typing import Any
 from urllib.parse import quote
 
+import httpx
 from fastapi import (
-    BackgroundTasks,
     Depends,
     FastAPI,
     Header,
@@ -26,22 +30,87 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.db import create_db_engine, create_session_factory, init_db
 from app.models import Company, Run, Verdict
 from app.pipeline import (
-    RunAlreadyInProgressError,
+    DEFAULT_STALE_RUN_MINUTES,
     create_run_record,
-    execute_run,
+    has_active_run,
     is_run_in_progress,
+    mark_run_failed,
     recover_stale_runs,
-    release_run_lock,
-    run_pipeline,
-    try_acquire_run_lock,
 )
 
 RUN_NOW_COOLDOWN_SECONDS = 300
 RUN_NOW_MAX_COMPANIES = 5
+GITHUB_API_TIMEOUT_S = 15.0
+
+
+class DispatchConfigError(RuntimeError):
+    """Raised when GitHub workflow_dispatch env vars are missing."""
+
+
+class DispatchRequestError(RuntimeError):
+    """Raised when GitHub workflow_dispatch returns an error or times out."""
+
+
+def dispatch_github_workflow(
+    run_id: str,
+    *,
+    max_companies: int | None = None,
+    settings: Settings | None = None,
+    client: httpx.Client | None = None,
+) -> None:
+    """Trigger the GitHub Actions schedule.yml workflow via workflow_dispatch."""
+    cfg = settings or get_settings(require_db=False, require_sheet=False)
+    token = cfg.gh_dispatch_token
+    repo = cfg.gh_repo
+    if not token or not repo:
+        missing = [
+            name
+            for name, val in (("GH_DISPATCH_TOKEN", token), ("GH_REPO", repo))
+            if not val
+        ]
+        raise DispatchConfigError(
+            f"Missing required environment variable(s): {', '.join(missing)}"
+        )
+
+    workflow_file = quote(cfg.gh_workflow_file, safe="")
+    url = f"https://api.github.com/repos/{repo}/actions/workflows/{workflow_file}/dispatches"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    payload = {
+        "ref": cfg.gh_ref,
+        "inputs": {
+            "run_id": run_id,
+            "max_companies": str(max_companies) if max_companies is not None else "",
+        },
+    }
+
+    try:
+        if client is not None:
+            resp = client.post(url, headers=headers, json=payload, timeout=GITHUB_API_TIMEOUT_S)
+        else:
+            with httpx.Client(timeout=GITHUB_API_TIMEOUT_S) as owned:
+                resp = owned.post(url, headers=headers, json=payload)
+    except httpx.HTTPError as exc:
+        raise DispatchRequestError(
+            f"GitHub dispatch request failed: {type(exc).__name__}"
+        ) from exc
+
+    if resp.status_code not in {200, 201, 204}:
+        detail = ""
+        with suppress(Exception):
+            body = resp.json()
+            if isinstance(body, dict) and body.get("message"):
+                detail = f": {body['message']}"
+        raise DispatchRequestError(
+            f"GitHub workflow dispatch returned HTTP {resp.status_code}{detail}"
+        )
 
 
 def _verify_bearer_token(
@@ -161,7 +230,7 @@ def _render_dashboard_html(
         if rows_html
         else "<tr><td colspan='6' class='empty'>No verdicts yet.</td></tr>"
     )
-    status_note = "A run is currently in progress." if run_in_progress else "Idle."
+    status_note = "A run is currently queued or running." if run_in_progress else "Idle."
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -201,8 +270,8 @@ def _render_dashboard_html(
   <header>
     <div>
       <h1>Company Intelligence Agent</h1>
-      <div class="muted">Public demo runs process up to {RUN_NOW_MAX_COMPANIES} companies,
-        once per {RUN_NOW_COOLDOWN_SECONDS // 60} minutes.</div>
+      <div class="muted">Runs execute in GitHub Actions. Public demo runs process up to
+        {RUN_NOW_MAX_COMPANIES} companies, once per {RUN_NOW_COOLDOWN_SECONDS // 60} minutes.</div>
     </div>
     <div class="actions">
       <button id="run-now-btn" class="btn" type="button">Run now</button>
@@ -231,12 +300,12 @@ def _render_dashboard_html(
     const statusEl = document.getElementById('run-status');
     btn.addEventListener('click', async () => {{
       btn.disabled = true;
-      statusEl.textContent = 'Starting run...';
+      statusEl.textContent = 'Queueing run in GitHub Actions...';
       try {{
         const resp = await fetch('/run-now', {{ method: 'POST' }});
         const data = await resp.json().catch(() => ({{}}));
         if (resp.ok) {{
-          statusEl.textContent = 'Run started: ' + (data.run_id || 'ok') +
+          statusEl.textContent = 'Run queued: ' + (data.run_id || 'ok') +
             ' (max ' + (data.max_companies || {RUN_NOW_MAX_COMPANIES}) +
             ' companies). Refresh shortly for updates.';
         }} else {{
@@ -262,18 +331,18 @@ def _default_session_factory() -> sessionmaker[Session]:
 def create_app(
     *,
     session_factory: sessionmaker[Session] | None = None,
-    runner_fn: Callable[..., Any] | None = None,
-    enable_scheduler: bool | None = None,
+    dispatch_fn: Callable[..., None] | None = None,
     run_now_cooldown_s: int = RUN_NOW_COOLDOWN_SECONDS,
+    stale_run_minutes: int = DEFAULT_STALE_RUN_MINUTES,
     clock: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
-    """Create and configure the FastAPI application."""
+    """Create and configure the lightweight FastAPI application (no browser)."""
     state: dict[str, Any] = {
         "session_factory": session_factory,
-        "scheduler": None,
         "last_run_now_at": None,
     }
     cooldown_lock = threading.Lock()
+    dispatcher = dispatch_fn or dispatch_github_workflow
 
     def get_session_factory() -> sessionmaker[Session]:
         sf = state["session_factory"]
@@ -282,26 +351,36 @@ def create_app(
             state["session_factory"] = sf
         return sf
 
-    def _run_in_background(
-        run_id: str,
+    def _active_run_exists(sf: sessionmaker[Session]) -> bool:
+        if is_run_in_progress():
+            return True
+        with suppress(Exception):
+            recover_stale_runs(sf, max_age_minutes=stale_run_minutes)
+            return has_active_run(sf, max_age_minutes=stale_run_minutes)
+        return False
+
+    def _queue_and_dispatch(
         sf: sessionmaker[Session],
-        max_companies: int | None = None,
-    ) -> None:
-        if runner_fn is not None:
-            try:
-                if max_companies is None:
-                    runner_fn(run_id, sf)
-                else:
-                    runner_fn(run_id, sf, max_companies=max_companies)
-            finally:
-                release_run_lock()
-            return
-        execute_run(
-            run_id=run_id,
-            session_factory=sf,
-            max_companies=max_companies,
-            release_lock=True,
-        )
+        *,
+        max_companies: int | None,
+    ) -> str:
+        run_id = create_run_record(sf, status="queued")
+        try:
+            dispatcher(run_id=run_id, max_companies=max_companies)
+        except DispatchConfigError as exc:
+            mark_run_failed(sf, run_id, str(exc), stage="dispatch")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+        except Exception as exc:
+            message = f"Failed to dispatch GitHub workflow: {exc}"
+            mark_run_failed(sf, run_id, message, stage="dispatch")
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=message,
+            ) from exc
+        return run_id
 
     def _fetch_latest_results(limit: int) -> list[dict[str, Any]]:
         sf = get_session_factory()
@@ -333,16 +412,10 @@ def create_app(
                 for verdict, company in rows
             ]
 
-    def _scheduled_job() -> None:
-        try:
-            run_pipeline(session_factory=get_session_factory())
-        except RunAlreadyInProgressError:
-            return
-        except Exception:
-            return
-
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        # In-app scheduler is intentionally disabled on Render; GitHub Actions runs
+        # the cron schedule and Playwright pipeline to stay within 512 MB RAM.
         settings = get_settings(require_db=False, require_sheet=False)
         if state["session_factory"] is None and settings.database_url:
             with suppress(Exception):
@@ -350,80 +423,58 @@ def create_app(
 
         if state["session_factory"] is not None:
             with suppress(Exception):
-                recover_stale_runs(state["session_factory"])
+                # Only expire runs older than 30 minutes so active GitHub Actions
+                # runs are never interrupted when Render restarts.
+                recover_stale_runs(
+                    state["session_factory"],
+                    max_age_minutes=stale_run_minutes,
+                )
 
-        scheduler_enabled = (
-            enable_scheduler if enable_scheduler is not None else settings.enable_scheduler
-        )
-        if scheduler_enabled:
-            from apscheduler.schedulers.background import BackgroundScheduler
-
-            scheduler = BackgroundScheduler()
-            scheduler.add_job(
-                _scheduled_job,
-                trigger="interval",
-                hours=6,
-                id="company_intel_pipeline",
-                replace_existing=True,
-                max_instances=1,
-            )
-            scheduler.start()
-            state["scheduler"] = scheduler
-
-        try:
-            yield
-        finally:
-            scheduler = state["scheduler"]
-            if scheduler is not None:
-                scheduler.shutdown(wait=False)
-                state["scheduler"] = None
+        yield
 
     app = FastAPI(title="Company Intelligence Agent", version="0.1.0", lifespan=lifespan)
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard() -> HTMLResponse:
         settings = get_settings(require_db=False, require_sheet=False)
+        active = False
         try:
+            sf = get_session_factory()
             results = _fetch_latest_results(limit=50)
+            active = _active_run_exists(sf)
         except Exception:
             results = []
         body = _render_dashboard_html(
             results,
             sheet_id=settings.sheet_id or None,
-            run_in_progress=is_run_in_progress(),
+            run_in_progress=active,
         )
         return HTMLResponse(content=body)
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "run_in_progress": is_run_in_progress()}
+        active = is_run_in_progress()
+        if state["session_factory"] is not None:
+            active = _active_run_exists(state["session_factory"])
+        return {"status": "ok", "run_in_progress": active}
 
     @app.post(
         "/run",
         status_code=status.HTTP_202_ACCEPTED,
         dependencies=[Depends(_verify_bearer_token)],
     )
-    def trigger_run(background_tasks: BackgroundTasks) -> dict[str, str]:
-        if not try_acquire_run_lock():
+    def trigger_run() -> dict[str, str]:
+        sf = get_session_factory()
+        if _active_run_exists(sf):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="A pipeline run is already in progress",
+                detail="A pipeline run is already queued or in progress",
             )
-        try:
-            sf = get_session_factory()
-            run_id = create_run_record(sf)
-        except Exception:
-            release_run_lock()
-            raise
-
-        background_tasks.add_task(_run_in_background, run_id, sf, None)
-        return {"run_id": run_id, "status": "running"}
+        run_id = _queue_and_dispatch(sf, max_companies=None)
+        return {"run_id": run_id, "status": "queued"}
 
     @app.post("/run-now", status_code=status.HTTP_202_ACCEPTED)
-    def trigger_run_now(
-        background_tasks: BackgroundTasks,
-        response: Response,
-    ) -> dict[str, Any]:
+    def trigger_run_now(response: Response) -> dict[str, Any]:
         """Public trigger limited to once per 5 minutes and at most 5 companies."""
         now = clock()
         with cooldown_lock:
@@ -439,28 +490,21 @@ def create_app(
                         headers={"Retry-After": str(retry_after)},
                     )
 
-        if not try_acquire_run_lock():
+        sf = get_session_factory()
+        if _active_run_exists(sf):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="A pipeline run is already in progress",
+                detail="A pipeline run is already queued or in progress",
             )
 
-        try:
-            sf = get_session_factory()
-            run_id = create_run_record(sf)
-        except Exception:
-            release_run_lock()
-            raise
+        run_id = _queue_and_dispatch(sf, max_companies=RUN_NOW_MAX_COMPANIES)
 
         with cooldown_lock:
             state["last_run_now_at"] = now
 
-        background_tasks.add_task(
-            _run_in_background, run_id, sf, RUN_NOW_MAX_COMPANIES
-        )
         return {
             "run_id": run_id,
-            "status": "running",
+            "status": "queued",
             "max_companies": RUN_NOW_MAX_COMPANIES,
         }
 

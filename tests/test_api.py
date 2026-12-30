@@ -1,9 +1,17 @@
+from datetime import timedelta
+
+import httpx
 from fastapi.testclient import TestClient
 
+from app.config import Settings
 from app.db import create_db_engine, create_session_factory, init_db, upsert_company
-from app.main import create_app
-from app.models import Run, Verdict, utcnow
-from app.pipeline import release_run_lock, try_acquire_run_lock
+from app.main import (
+    DispatchConfigError,
+    DispatchRequestError,
+    create_app,
+    dispatch_github_workflow,
+)
+from app.models import Company, Run, Verdict, utcnow
 
 
 def _make_session_factory():
@@ -14,17 +22,17 @@ def _make_session_factory():
 
 def test_health_endpoint() -> None:
     sf = _make_session_factory()
-    app = create_app(session_factory=sf, enable_scheduler=False)
+    app = create_app(session_factory=sf)
     with TestClient(app) as client:
         resp = client.get("/health")
     assert resp.status_code == 200
-    assert resp.json()["status"] == "ok"
+    assert resp.json() == {"status": "ok", "run_in_progress": False}
 
 
 def test_run_requires_valid_bearer_token(monkeypatch) -> None:
     monkeypatch.setenv("TRIGGER_TOKEN", "test-secret-token")
     sf = _make_session_factory()
-    app = create_app(session_factory=sf, enable_scheduler=False)
+    app = create_app(session_factory=sf)
 
     with TestClient(app) as client:
         assert client.post("/run").status_code == 401
@@ -38,26 +46,15 @@ def test_run_requires_valid_bearer_token(monkeypatch) -> None:
         )
 
 
-def test_run_starts_background_task_and_tracks_status(monkeypatch) -> None:
+def test_run_queues_row_and_dispatches_github_workflow(monkeypatch) -> None:
     monkeypatch.setenv("TRIGGER_TOKEN", "test-secret-token")
     sf = _make_session_factory()
+    dispatched: list[tuple[str, int | None]] = []
 
-    def fake_runner(run_id: str, session_factory) -> None:
-        with session_factory() as session:
-            run = session.get(Run, run_id)
-            assert run is not None
-            run.status = "completed"
-            run.finished_at = utcnow()
-            run.processed = 2
-            run.succeeded = 2
-            run.failed = 0
-            session.commit()
+    def fake_dispatch(*, run_id: str, max_companies: int | None = None) -> None:
+        dispatched.append((run_id, max_companies))
 
-    app = create_app(
-        session_factory=sf,
-        runner_fn=fake_runner,
-        enable_scheduler=False,
-    )
+    app = create_app(session_factory=sf, dispatch_fn=fake_dispatch)
 
     with TestClient(app) as client:
         resp = client.post(
@@ -66,35 +63,96 @@ def test_run_starts_background_task_and_tracks_status(monkeypatch) -> None:
         )
         assert resp.status_code == 202
         data = resp.json()
-        assert data["status"] == "running"
+        assert data["status"] == "queued"
         run_id = data["run_id"]
+        assert dispatched == [(run_id, None)]
 
-        # TestClient executes BackgroundTasks before returning.
         status_resp = client.get(f"/runs/{run_id}")
         assert status_resp.status_code == 200
-        run_data = status_resp.json()
-        assert run_data["status"] == "completed"
-        assert run_data["processed"] == 2
-        assert run_data["succeeded"] == 2
+        assert status_resp.json()["status"] == "queued"
+
+        # A second trigger while the queued run is active (< 30m) returns 409.
+        conflict = client.post(
+            "/run",
+            headers={"Authorization": "Bearer test-secret-token"},
+        )
+        assert conflict.status_code == 409
 
         assert client.get("/runs/does-not-exist").status_code == 404
 
 
-def test_overlapping_run_returns_409(monkeypatch) -> None:
+def test_dispatch_failure_marks_run_failed_and_returns_clear_error(monkeypatch) -> None:
     monkeypatch.setenv("TRIGGER_TOKEN", "test-secret-token")
     sf = _make_session_factory()
-    app = create_app(session_factory=sf, enable_scheduler=False)
 
-    assert try_acquire_run_lock() is True
-    try:
-        with TestClient(app) as client:
-            resp = client.post(
-                "/run",
-                headers={"Authorization": "Bearer test-secret-token"},
-            )
-            assert resp.status_code == 409
-    finally:
-        release_run_lock()
+    def failing_dispatch(*, run_id: str, max_companies: int | None = None) -> None:
+        raise DispatchRequestError("GitHub workflow dispatch returned HTTP 403: Bad credentials")
+
+    app = create_app(session_factory=sf, dispatch_fn=failing_dispatch)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/run",
+            headers={"Authorization": "Bearer test-secret-token"},
+        )
+    assert resp.status_code == 502
+    assert "403" in resp.json()["detail"]
+
+    with sf() as session:
+        runs = session.query(Run).all()
+        assert len(runs) == 1
+        assert runs[0].status == "failed"
+        assert "403" in (runs[0].error or "")
+
+
+def test_missing_dispatch_config_returns_503(monkeypatch) -> None:
+    monkeypatch.setenv("TRIGGER_TOKEN", "test-secret-token")
+    sf = _make_session_factory()
+
+    def unconfigured_dispatch(*, run_id: str, max_companies: int | None = None) -> None:
+        raise DispatchConfigError("Missing required environment variable(s): GH_DISPATCH_TOKEN")
+
+    app = create_app(session_factory=sf, dispatch_fn=unconfigured_dispatch)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/run",
+            headers={"Authorization": "Bearer test-secret-token"},
+        )
+    assert resp.status_code == 503
+    assert "GH_DISPATCH_TOKEN" in resp.json()["detail"]
+
+
+def test_dispatch_github_workflow_http_payload() -> None:
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers.get("Authorization")
+        seen["body"] = request.content.decode("utf-8")
+        return httpx.Response(204)
+
+    settings = Settings(
+        database_url="",
+        sheet_id="",
+        google_service_account_file=None,
+        google_service_account_json=None,
+        gemini_api_key=None,
+        trigger_token=None,
+        gh_dispatch_token="gh-pat-test",
+        gh_repo="acme/company-intel-agent",
+        gh_workflow_file="schedule.yml",
+        gh_ref="main",
+    )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        dispatch_github_workflow("run-xyz", max_companies=5, settings=settings, client=client)
+
+    assert (
+        seen["url"]
+        == "https://api.github.com/repos/acme/company-intel-agent/actions/workflows/schedule.yml/dispatches"
+    )
+    assert seen["auth"] == "Bearer gh-pat-test"
+    assert '"run_id":"run-xyz"' in str(seen["body"]) or '"run_id": "run-xyz"' in str(seen["body"])
+    assert '"max_companies":"5"' in str(seen["body"]) or '"max_companies": "5"' in str(seen["body"])
 
 
 def test_results_returns_verdicts_newest_first_without_secrets(monkeypatch) -> None:
@@ -130,7 +188,7 @@ def test_results_returns_verdicts_newest_first_without_secrets(monkeypatch) -> N
         )
         session.commit()
 
-    app = create_app(session_factory=sf, enable_scheduler=False)
+    app = create_app(session_factory=sf)
     with TestClient(app) as client:
         resp = client.get("/results")
 
@@ -145,8 +203,6 @@ def test_results_returns_verdicts_newest_first_without_secrets(monkeypatch) -> N
 
 
 def test_dashboard_escapes_html_and_includes_links_and_button(monkeypatch) -> None:
-    from app.models import Company
-
     monkeypatch.setenv("SHEET_ID", "test-sheet-123")
     sf = _make_session_factory()
     with sf() as session:
@@ -170,7 +226,7 @@ def test_dashboard_escapes_html_and_includes_links_and_button(monkeypatch) -> No
         )
         session.commit()
 
-    app = create_app(session_factory=sf, enable_scheduler=False)
+    app = create_app(session_factory=sf)
     with TestClient(app) as client:
         resp = client.get("/")
 
@@ -186,41 +242,42 @@ def test_dashboard_escapes_html_and_includes_links_and_button(monkeypatch) -> No
     assert "Run now" in body
 
 
-def test_run_now_rate_limit_max_companies_and_lock() -> None:
+def test_run_now_rate_limit_max_companies_and_active_conflict() -> None:
     sf = _make_session_factory()
     now = {"t": 1000.0}
-    seen_caps: list[int | None] = []
+    dispatched: list[tuple[str, int | None]] = []
 
-    def fake_runner(run_id: str, session_factory, *, max_companies: int | None = None) -> None:
-        seen_caps.append(max_companies)
-        with session_factory() as session:
-            run = session.get(Run, run_id)
-            if run is not None:
-                run.status = "completed"
-                run.finished_at = utcnow()
-                session.commit()
+    def fake_dispatch(*, run_id: str, max_companies: int | None = None) -> None:
+        dispatched.append((run_id, max_companies))
 
     app = create_app(
         session_factory=sf,
-        runner_fn=fake_runner,
-        enable_scheduler=False,
+        dispatch_fn=fake_dispatch,
         run_now_cooldown_s=300,
         clock=lambda: now["t"],
     )
 
     with TestClient(app) as client:
-        # While lock is held, returns 409 and does NOT consume cooldown.
-        assert try_acquire_run_lock() is True
-        try:
-            busy = client.post("/run-now")
-            assert busy.status_code == 409
-        finally:
-            release_run_lock()
+        # Active recent run in DB -> 409, does NOT consume cooldown.
+        with sf() as session:
+            session.add(Run(id="active-gha-run", status="running", started_at=utcnow()))
+            session.commit()
+
+        busy = client.post("/run-now")
+        assert busy.status_code == 409
+
+        # Finish that run so /run-now can proceed.
+        with sf() as session:
+            r = session.get(Run, "active-gha-run")
+            assert r is not None
+            r.status = "completed"
+            session.commit()
 
         first = client.post("/run-now")
         assert first.status_code == 202
+        assert first.json()["status"] == "queued"
         assert first.json()["max_companies"] == 5
-        assert seen_caps == [5]
+        assert dispatched[-1][1] == 5
 
         # Calling again within 5 minutes returns 429 with Retry-After.
         now["t"] += 60.0
@@ -228,23 +285,53 @@ def test_run_now_rate_limit_max_companies_and_lock() -> None:
         assert limited.status_code == 429
         assert "Retry-After" in limited.headers
 
-        # After 5 minutes, allowed again.
+        # Complete the first run and advance past cooldown.
+        with sf() as session:
+            r = session.get(Run, first.json()["run_id"])
+            assert r is not None
+            r.status = "completed"
+            session.commit()
+
         now["t"] += 241.0
         second = client.post("/run-now")
         assert second.status_code == 202
-        assert seen_caps == [5, 5]
+        assert [cap for _, cap in dispatched] == [5, 5]
 
 
-def test_startup_recovers_stale_running_runs() -> None:
+def test_startup_keeps_recent_gha_run_and_expires_old_runs() -> None:
     sf = _make_session_factory()
     with sf() as session:
-        session.add(Run(id="old-crash-run", status="running"))
+        session.add(
+            Run(
+                id="active-recent-run",
+                status="running",
+                started_at=utcnow() - timedelta(minutes=5),
+            )
+        )
+        session.add(
+            Run(
+                id="old-stale-run",
+                status="running",
+                started_at=utcnow() - timedelta(minutes=45),
+            )
+        )
+        session.add(
+            Run(
+                id="old-queued-run",
+                status="queued",
+                started_at=utcnow() - timedelta(minutes=35),
+            )
+        )
         session.commit()
 
-    app = create_app(session_factory=sf, enable_scheduler=False)
+    app = create_app(session_factory=sf, stale_run_minutes=30)
     with TestClient(app) as client:
-        resp = client.get("/runs/old-crash-run")
+        recent = client.get("/runs/active-recent-run")
+        old_run = client.get("/runs/old-stale-run")
+        old_queued = client.get("/runs/old-queued-run")
 
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "failed"
-    assert "restart" in (resp.json()["error"] or "").lower()
+    assert recent.status_code == 200
+    assert recent.json()["status"] == "running"
+    assert old_run.json()["status"] == "failed"
+    assert "30 minutes" in (old_run.json()["error"] or "")
+    assert old_queued.json()["status"] == "failed"

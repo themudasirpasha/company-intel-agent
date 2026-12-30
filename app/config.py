@@ -27,6 +27,10 @@ class Settings:
     gemini_api_key: str | None
     trigger_token: str | None
     enable_scheduler: bool = False
+    gh_dispatch_token: str | None = None
+    gh_repo: str | None = None
+    gh_workflow_file: str = "schedule.yml"
+    gh_ref: str = "main"
 
     def __repr__(self) -> str:
         """Avoid accidentally printing secrets in repr/tracebacks."""
@@ -40,6 +44,8 @@ class Settings:
             f"{'<set>' if self.google_service_account_json else '<unset>'}, "
             f"gemini_api_key={'<set>' if self.gemini_api_key else '<unset>'}, "
             f"trigger_token={'<set>' if self.trigger_token else '<unset>'}, "
+            f"gh_dispatch_token={'<set>' if self.gh_dispatch_token else '<unset>'}, "
+            f"gh_repo={'<set>' if self.gh_repo else '<unset>'}, "
             f"enable_scheduler={self.enable_scheduler}"
             ")"
         )
@@ -61,6 +67,10 @@ def get_settings(*, require_db: bool = True, require_sheet: bool = True) -> Sett
     gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip() or None
     trigger_token = os.getenv("TRIGGER_TOKEN", "").strip() or None
     enable_scheduler = _env_flag("ENABLE_SCHEDULER", default=False)
+    gh_dispatch_token = os.getenv("GH_DISPATCH_TOKEN", "").strip() or None
+    gh_repo = os.getenv("GH_REPO", "").strip() or None
+    gh_workflow_file = os.getenv("GH_WORKFLOW_FILE", "").strip() or "schedule.yml"
+    gh_ref = os.getenv("GH_REF", "").strip() or "main"
 
     if require_db and not database_url:
         raise ValueError("Missing required environment variable: DATABASE_URL")
@@ -75,6 +85,10 @@ def get_settings(*, require_db: bool = True, require_sheet: bool = True) -> Sett
         gemini_api_key=gemini_api_key,
         trigger_token=trigger_token,
         enable_scheduler=enable_scheduler,
+        gh_dispatch_token=gh_dispatch_token,
+        gh_repo=gh_repo,
+        gh_workflow_file=gh_workflow_file,
+        gh_ref=gh_ref,
     )
 
 

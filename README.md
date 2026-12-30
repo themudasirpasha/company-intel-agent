@@ -1,23 +1,31 @@
 # Company Intelligence Agent
 
-Automated company research and qualification pipeline backed by Playwright, Google News RSS, Wikipedia, Gemini 2.5 Flash, Neon Postgres, Google Sheets, and FastAPI — deployed on Render (free Docker web service, 512 MB RAM).
+Automated company research and qualification pipeline backed by Playwright, Google News RSS, Wikipedia, Gemini 2.5 Flash, Neon Postgres, Google Sheets, FastAPI (Render), and GitHub Actions.
 
 ## Overview
 
-The agent reads target companies from a Google Sheet (`Sheet1`), gathers three independent public signals per company, evaluates fit using Gemini 2.5 Flash with strict code-level guardrails, persists every signal, verdict, and error log to Postgres (Neon), and syncs verdicts back into the Sheet. A lightweight FastAPI service exposes a read-only dashboard (`GET /`), a rate-limited public demo trigger (`POST /run-now`), and a bearer-protected automation endpoint (`POST /run`).
+The agent reads target companies from a Google Sheet (`Sheet1`), gathers three independent public signals per company, evaluates fit using Gemini 2.5 Flash with strict code-level guardrails, persists every signal, verdict, and error log to Postgres (Neon), and syncs verdicts back into the Sheet.
+
+### Why Execution Runs in GitHub Actions (Not Render)
+
+Render's free tier provides **512 MB RAM and 0.1 CPU**, which ran out of memory when launching Playwright Chromium inside the web service. To stay fast, reliable, and free:
+- **Render** runs only the lightweight FastAPI dashboard (`GET /`), read endpoints (`GET /results`, `GET /runs/{id}`, `GET /health`), and GitHub dispatch triggers (`POST /run`, `POST /run-now`). Render **never** launches a browser and has its in-app scheduler disabled.
+- **GitHub Actions** (`.github/workflows/schedule.yml`) runs Playwright Chromium and the full pipeline on Ubuntu runners (`7+ GB RAM`, `2+ vCPU`) on a 15-minute cron schedule and whenever dispatched by Render.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    GHA["GitHub Actions\n(cron every 15m)"] -->|"POST /run (Bearer token)"| API["FastAPI on Render\n(1 worker, 512 MB RAM)"]
-    UI["Browser User"] -->|"GET / & POST /run-now\n(5 min cooldown, max 5)"| API
-    API --> Pipe["Pipeline\n(Global lock + recovery)"]
+    UI["Browser User"] -->|"GET / & POST /run-now\n(5 min cooldown, max 5)"| API["FastAPI on Render\n(UI + API only, no browser)"]
+    Ext["Automation"] -->|"POST /run (Bearer token)"| API
+    API -->|"workflow_dispatch\n(run_id, max_companies)"| GHA["GitHub Actions\n(cron 15m + dispatch,\nPlaywright Chromium)"]
+    API <-->|"Read verdicts / Queue runs"| DB[("Neon Postgres\n(companies, signals,\nverdicts, runs, run_logs)")]
+    GHA -->|"run_once.py"| Pipe["Pipeline"]
     Pipe <-->|"Read rows / Write verdicts"| Sheet["Google Sheet\n(Sheet1)"]
-    Pipe --> S1["Playwright Chromium\n(public pages, SSRF guard,\nblocks images/media/fonts)"]
+    Pipe --> S1["Playwright Chromium\n(public pages, SSRF guard,\nblocks images/media/fonts/css)"]
     Pipe --> S2["Google News RSS\n(httpx)"]
     Pipe --> S3["Wikipedia REST + Search\n(httpx)"]
-    S1 & S2 & S3 --> DB[("Neon Postgres\n(companies, signals,\nverdicts, runs, run_logs)")]
+    S1 & S2 & S3 --> DB
     S1 & S2 & S3 --> Judge["Gemini 2.5 Flash\n(structured JSON +\ncode guardrails)"]
     Judge --> DB
     Judge --> Sheet
@@ -46,11 +54,17 @@ Evidence must come **only** from collected signals. If a cited source did not ac
    - `SHEET_ID` — Google Sheet ID (`Sheet1` row 1 headers: `Company`, `Website`, `Status`, `Fit`, `Confidence`, `Evidence`, `Follow-up`, `Updated At`)
    - `GOOGLE_SERVICE_ACCOUNT_FILE` — path to local service account JSON file (e.g. `secrets/sa.json`)
    - `TRIGGER_TOKEN` — secret bearer token protecting `POST /run`
-   - `ENABLE_SCHEDULER` — optional (`true`/`false`, default `false`) for in-process 6-hour APScheduler
+   - `GH_DISPATCH_TOKEN` — GitHub token with `actions: write` permission (used by Render to trigger `workflow_dispatch`)
+   - `GH_REPO` — GitHub repository slug (`owner/repo`)
+   - `GH_WORKFLOW_FILE` — optional (default `schedule.yml`)
+   - `GH_REF` — optional branch/ref (default `main`)
+   - `WEBSITE_NAV_TIMEOUT_S` — optional (default `60`)
+   - `WEBSITE_BUDGET_S` — optional (default `90`)
 3. Verify connectivity and run locally:
    ```powershell
    python check_connections.py
    python run_once.py
+   python run_once.py --run-id demo-1 --max-companies 5
    uvicorn app.main:app --port 7860
    ```
 4. Run lint and tests:
@@ -59,28 +73,36 @@ Evidence must come **only** from collected signals. If a cited source did not ac
    pytest
    ```
 
-### Render Deployment (Free Web Service, Docker)
+### Render Deployment (Dashboard + API Only)
 
 1. Create a **Web Service** on Render using **Docker** (auto-detects `Dockerfile`).
 2. Configure environment variables in Render Dashboard:
-   - `GEMINI_API_KEY`
    - `DATABASE_URL`
    - `SHEET_ID`
-   - `GOOGLE_SERVICE_ACCOUNT_JSON` (raw JSON contents of the service account key; preferred over mounting a file in deployment)
    - `TRIGGER_TOKEN`
-   - `ENABLE_SCHEDULER=false` (recommended when using GitHub Actions cron)
-3. Configure GitHub repository secrets for `.github/workflows/schedule.yml`:
-   - `APP_URL` — deployed Render URL (e.g. `https://your-service.onrender.com`)
-   - `TRIGGER_TOKEN` — matching bearer token
+   - `GH_DISPATCH_TOKEN` (fine-grained PAT with `Actions: Read and write` on this repo)
+   - `GH_REPO` (e.g. `your-user/company-intel-agent`)
+   - Optional: `GH_WORKFLOW_FILE=schedule.yml`, `GH_REF=main`
 
-The container uses `mcr.microsoft.com/playwright/python:v1.66.1-noble` (matching `playwright==1.66.1`), runs as a non-root user (`appuser`), and starts `uvicorn` with `--workers 1` on `${PORT:-7860}`.
+The in-app scheduler is disabled on Render, and Render never launches Chromium.
+
+### GitHub Actions Secrets (Pipeline Runner)
+
+Configure these repository secrets for `.github/workflows/schedule.yml`:
+- `GEMINI_API_KEY`
+- `DATABASE_URL`
+- `SHEET_ID`
+- `GOOGLE_SERVICE_ACCOUNT_JSON` (raw JSON contents of the service account key)
+
+`APP_URL` is no longer needed because GitHub Actions runs `run_once.py` directly instead of calling Render.
 
 ## Tool Choices
 
-- **Why Render (instead of Hugging Face Spaces):** Render supports standard Docker web services with straightforward env-var secret injection (`GOOGLE_SERVICE_ACCOUNT_JSON`), dynamic `$PORT` binding, predictable HTTP endpoints for external cron waking/polling, and a free tier suited for low-volume webhook-driven runs.
-- **Playwright (real browser):** Renders JS-heavy company homepages, `/about`, and `/careers` pages while enforcing strict low-memory flags (`--disable-dev-shm-usage`, single Chromium instance, one page at a time, blocking images/media/fonts, closing contexts after each company).
-- **Google News RSS & Wikipedia REST + Search API:** Zero-cost independent HTTP signals that validate activity/growth and background without paid scraping APIs.
-- **Neon Postgres + SQLAlchemy 2.0:** Serverless Postgres with `UNIQUE(normalized_domain)` upserts and structured tables for `companies`, `signals`, `verdicts`, `runs`, and `run_logs`.
+- **GitHub Actions for execution:** Plenty of RAM/CPU for real Playwright Chromium on free tier, built-in `concurrency` group to prevent overlapping runs, and native `cron` + `workflow_dispatch`.
+- **Render free tier for dashboard/API:** Lightweight always-accessible URL for `GET /`, `GET /results`, `GET /runs/{id}`, and dispatching GitHub Actions workflows with zero browser memory footprint.
+- **Playwright (real browser):** Renders JS-heavy homepages, `/about`, and `/careers` pages with `wait_until="commit"`, blocking images/media/fonts/stylesheets, low-memory flags (`--disable-dev-shm-usage`), and keeping partial text if a slow page times out.
+- **Google News RSS & Wikipedia REST + Search API:** Zero-cost independent HTTP signals without paid scraping APIs.
+- **Neon Postgres + SQLAlchemy 2.0:** Serverless Postgres shared cleanly between Render and GitHub Actions with `UNIQUE(normalized_domain)` upserts.
 - **Gemini 2.5 Flash (`google-genai`):** Fast, free-tier-friendly structured JSON output validated by Pydantic.
 - **gspread:** Simple Google Sheets sync so reviewers can add companies or inspect verdicts directly in a spreadsheet.
 
@@ -89,9 +111,9 @@ The container uses `mcr.microsoft.com/playwright/python:v1.66.1-noble` (matching
 - **No duplicate companies:** Every website is normalized to a canonical domain (`app/domain.py`) and upserted using `INSERT ... ON CONFLICT (normalized_domain) DO UPDATE`.
 - **Incremental processing:** Rows already `Done` with an existing verdict are skipped. New rows, `Failed`, `Retry`, `Rerun`, and rows stuck in `Processing` are processed.
 - **SSRF protection:** URLs targeting `localhost`, `.local`/`.internal`, or literal/DNS-resolved private, loopback, link-local, multicast, or reserved IPs are rejected before browser navigation. Redirect targets are re-checked.
-- **Isolation & retries:** Every collector and every company is wrapped in `try/except` with explicit timeouts (15s total budget per website, 7s per page), retries with exponential backoff, and DB logging in `run_logs`.
+- **Isolation & retries:** Every collector and every company is wrapped in `try/except` with explicit timeouts (`60s` nav timeout, `90s` website budget per company), retries with exponential backoff, and DB logging in `run_logs`.
 - **Gemini rate limits (HTTP 429):** Retried with backoff; if still failing, that row is marked `Retry` and the pipeline continues to the remaining companies.
-- **Restart recovery & locking:** A global in-process lock prevents overlapping runs (`HTTP 409`). On startup, any DB `runs` rows left in `running` state from a crash/restart are marked `failed` (`Interrupted by server restart`), and Sheet rows stuck in `Processing` are retried automatically.
+- **Cross-service locking & stale recovery:** GitHub Actions uses `concurrency: group: company-intel-pipeline` (`cancel-in-progress: false`). The API rejects new triggers with `HTTP 409` if a non-stale `queued` or `running` row exists in Postgres. On Render startup, **only runs older than 30 minutes** are expired — active GitHub Actions runs are never marked stale. Rows stuck in `Processing` are automatically retried.
 
 ## Endpoints
 
@@ -99,23 +121,23 @@ The container uses `mcr.microsoft.com/playwright/python:v1.66.1-noble` (matching
 | :--- | :--- | :--- | :--- |
 | `GET` | `/` | Public | HTML dashboard of latest verdicts (all text escaped), Sheet & `/docs` links, and "Run now" button. |
 | `GET` | `/health` | Public | Liveness check returning `{"status": "ok", "run_in_progress": bool}`. |
-| `POST` | `/run` | `Bearer <TRIGGER_TOKEN>` | Starts a full run in the background (`202` + `run_id`, `409` if running, `401` if unauthorized). |
-| `POST` | `/run-now` | Public (rate-limited) | Demo trigger: max 1 call per 5 minutes (`429` + `Retry-After`), max 5 companies per run, `409` if running. |
-| `GET` | `/runs/{id}` | Public | Status and counts (`processed`, `succeeded`, `failed`) for a run. |
+| `POST` | `/run` | `Bearer <TRIGGER_TOKEN>` | Creates a `queued` run row and dispatches GitHub Actions (`202` + `run_id`, `409` if active, `401` if unauthorized, `502`/`503` if dispatch fails). |
+| `POST` | `/run-now` | Public (rate-limited) | Demo trigger: creates a `queued` run row and dispatches with `max_companies=5` (max 1 call per 5 minutes, `429` + `Retry-After`, `409` if active). |
+| `GET` | `/runs/{id}` | Public | Status (`queued`/`running`/`completed`/`failed`) and counts (`processed`, `succeeded`, `failed`). |
 | `GET` | `/results` | Public | Verdicts joined with companies, newest first (`?limit=`, max 500). No secrets exposed. |
 
 ## Limits
 
-- Render free tier has **512 MB RAM** and sleeps when idle (cold starts can take 30–60s; `schedule.yml` wakes `/health` with retries).
-- Gemini free tier has per-minute/daily rate limits, so large sheets may take multiple scheduled runs via `Retry` rows.
+- GitHub Actions `workflow_dispatch` has a small startup delay (typically 10–40 seconds to boot a runner and install Chromium); `GET /runs/{id}` transitions from `queued` → `running` → `completed`/`failed`.
 - GitHub Actions `schedule` cron runs on best-effort timing (every 15 minutes configured) and can be delayed under load.
+- Render free tier sleeps when idle (cold starts affect only dashboard/API page loads, not scheduled runs).
+- Gemini free tier has per-minute/daily rate limits, so large sheets may take multiple scheduled runs via `Retry` rows.
 - Public `POST /run-now` is intentionally capped at once per 5 minutes and 5 companies per run.
 - Only public pages are read; sites requiring logins or CAPTCHAs are skipped gracefully.
 
 ## What I Would Change Next
 
-- Move from an in-process lock and background thread to a durable queue/worker (e.g., Postgres advisory locks + dedicated worker) to support horizontal scaling.
+- Cache the Playwright Chromium binary in GitHub Actions (or run a custom container image) to cut workflow startup time.
 - Add structured JSON logging and lightweight metrics/alerting (e.g., failure rate and Gemini 429 counts).
 - Add per-domain caching / TTL for Wikipedia and news signals so reruns avoid redundant HTTP calls.
-- Add Playwright route-level DNS pinning / custom resolver hook for complete DNS-rebinding resistance in high-security deployments.
 - Add Alembic migrations instead of `Base.metadata.create_all` as the schema evolves.

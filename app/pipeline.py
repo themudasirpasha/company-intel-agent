@@ -77,18 +77,28 @@ def is_run_in_progress() -> bool:
 def recover_stale_runs(
     session_factory: sessionmaker[Session],
     *,
-    max_age_minutes: int | None = None,
-    reason: str = "Interrupted by server restart",
+    max_age_minutes: int | None = DEFAULT_STALE_RUN_MINUTES,
+    reason: str | None = None,
 ) -> int:
-    """Mark stale 'running' Run rows as failed so restarts leave no ghost locks.
+    """Mark stale 'queued'/'running' Run rows as failed.
 
-    When ``max_age_minutes`` is None (startup recovery), all 'running' rows are
-    recovered immediately because the single-worker lock is in-process.
+    Defaults to expiring runs older than DEFAULT_STALE_RUN_MINUTES (30 minutes)
+    so runs actively executing in GitHub Actions are never interrupted on Render
+    restart.
     """
-    cutoff = utcnow() - timedelta(minutes=max_age_minutes) if max_age_minutes is not None else None
+    cutoff = (
+        utcnow() - timedelta(minutes=max_age_minutes)
+        if max_age_minutes is not None
+        else None
+    )
+    msg = reason or (
+        f"Marked stale after exceeding {max_age_minutes} minutes"
+        if max_age_minutes is not None
+        else "Interrupted by server restart"
+    )
     recovered = 0
     with session_factory() as session:
-        stmt = select(Run).where(Run.status == "running")
+        stmt = select(Run).where(Run.status.in_(("running", "queued")))
         if cutoff is not None:
             stmt = stmt.where(Run.started_at < cutoff)
         stale_runs = session.scalars(stmt).all()
@@ -96,18 +106,37 @@ def recover_stale_runs(
         for run in stale_runs:
             run.status = "failed"
             run.finished_at = now
-            run.error = reason
+            run.error = msg
             _log_event(
                 session,
                 run_id=run.id,
                 stage="recovery",
                 level="WARNING",
-                message=reason,
+                message=msg,
             )
             recovered += 1
         if recovered:
             session.commit()
     return recovered
+
+
+def has_active_run(
+    session_factory: sessionmaker[Session],
+    *,
+    max_age_minutes: int = DEFAULT_STALE_RUN_MINUTES,
+) -> bool:
+    """Return True if a non-stale 'queued' or 'running' Run exists in the DB."""
+    cutoff = utcnow() - timedelta(minutes=max_age_minutes)
+    with session_factory() as session:
+        active = session.scalar(
+            select(Run.id)
+            .where(
+                Run.status.in_(("queued", "running")),
+                Run.started_at >= cutoff,
+            )
+            .limit(1)
+        )
+        return active is not None
 
 
 def should_process_row(row: SheetRow, has_existing_verdict: bool) -> bool:
@@ -237,13 +266,59 @@ def create_run_record(
     session_factory: sessionmaker[Session],
     *,
     run_id: str | None = None,
+    status: str = "running",
 ) -> str:
-    """Create and persist a new Run row in 'running' state."""
+    """Create and persist a new Run row with the requested initial status."""
     rid = run_id or uuid.uuid4().hex
     with session_factory() as session:
-        session.add(Run(id=rid, status="running", started_at=utcnow()))
+        session.add(Run(id=rid, status=status, started_at=utcnow()))
         session.commit()
     return rid
+
+
+def claim_or_create_run_record(
+    session_factory: sessionmaker[Session],
+    *,
+    run_id: str | None = None,
+) -> str:
+    """Claim an existing queued Run row by ID or create a new 'running' row."""
+    rid = (run_id or "").strip() or uuid.uuid4().hex
+    with session_factory() as session:
+        existing = session.get(Run, rid)
+        if existing is None:
+            session.add(Run(id=rid, status="running", started_at=utcnow()))
+        else:
+            existing.status = "running"
+            existing.started_at = utcnow()
+            existing.finished_at = None
+            existing.error = None
+        session.commit()
+    return rid
+
+
+def mark_run_failed(
+    session_factory: sessionmaker[Session],
+    run_id: str,
+    error: str,
+    *,
+    stage: str = "dispatch",
+) -> None:
+    """Mark a Run row failed and record the reason in run_logs."""
+    reason = _short_reason(error)
+    with session_factory() as session:
+        run_row = session.get(Run, run_id)
+        if run_row is not None:
+            run_row.status = "failed"
+            run_row.finished_at = utcnow()
+            run_row.error = reason
+        _log_event(
+            session,
+            run_id=run_id,
+            stage=stage,
+            level="ERROR",
+            message=reason,
+        )
+        session.commit()
 
 
 def _open_shared_browser(
@@ -546,18 +621,20 @@ def run_pipeline(
     worksheet: Any | None = None,
     collect_fn: Callable[[str, str], list[SignalResult]] | None = None,
     judge_fn: Callable[[str, str, list[SignalResult]], JudgeResult] | None = None,
+    run_id: str | None = None,
     max_companies: int | None = None,
 ) -> RunSummary:
-    """Acquire the global lock, create a Run record, and execute one full run."""
+    """Acquire the global lock, claim/create a Run record, and execute one run."""
     if not try_acquire_run_lock():
         raise RunAlreadyInProgressError("A pipeline run is already in progress")
 
-    run_id: str | None = None
+    active_run_id: str | None = None
     try:
-        run_id = create_run_record(session_factory)
+        recover_stale_runs(session_factory, max_age_minutes=DEFAULT_STALE_RUN_MINUTES)
+        active_run_id = claim_or_create_run_record(session_factory, run_id=run_id)
         with nullcontext():
             return execute_run(
-                run_id=run_id,
+                run_id=active_run_id,
                 session_factory=session_factory,
                 worksheet=worksheet,
                 collect_fn=collect_fn,
@@ -566,6 +643,6 @@ def run_pipeline(
                 release_lock=True,
             )
     except Exception:
-        if run_id is None:
+        if active_run_id is None:
             release_run_lock()
         raise
