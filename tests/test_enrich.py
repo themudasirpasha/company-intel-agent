@@ -9,8 +9,11 @@ from app.enrich.website import (
     _block_heavy_resources,
     _clean_text,
     _collect_pages_within_budget,
+    _load_page_text,
     _looks_blocked,
     fetch_website,
+    get_default_nav_timeout_ms,
+    get_default_total_budget_s,
 )
 from app.enrich.wikipedia import fetch_wikipedia_summary
 
@@ -446,7 +449,7 @@ def test_website_blocks_private_resolved_ip_and_heavy_resources() -> None:
         def continue_(self) -> None:
             self.action = "continue"
 
-    for blocked in ("image", "media", "font"):
+    for blocked in ("image", "media", "font", "stylesheet"):
         route = FakeRoute(blocked)
         _block_heavy_resources(route)
         assert route.action == "abort"
@@ -454,6 +457,59 @@ def test_website_blocks_private_resolved_ip_and_heavy_resources() -> None:
     doc_route = FakeRoute("document")
     _block_heavy_resources(doc_route)
     assert doc_route.action == "continue"
+
+
+def test_website_env_timeout_defaults_and_overrides(monkeypatch) -> None:
+    monkeypatch.delenv("WEBSITE_NAV_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("WEBSITE_BUDGET_S", raising=False)
+    assert get_default_nav_timeout_ms() == 60_000
+    assert get_default_total_budget_s() == 90.0
+
+    monkeypatch.setenv("WEBSITE_NAV_TIMEOUT_S", "45")
+    monkeypatch.setenv("WEBSITE_BUDGET_S", "75")
+    assert get_default_nav_timeout_ms() == 45_000
+    assert get_default_total_budget_s() == 75.0
+
+
+def test_website_wait_until_commit_keeps_text_on_timeout() -> None:
+    seen_goto: dict[str, object] = {}
+
+    class SlowFakePage:
+        url = "https://acme.example.com/"
+
+        def goto(self, url: str, *, wait_until: str, timeout: int):
+            seen_goto["url"] = url
+            seen_goto["wait_until"] = wait_until
+            seen_goto["timeout"] = timeout
+            raise TimeoutError("Page.goto: Timeout 60000ms exceeded")
+
+        def title(self) -> str:
+            return "Acme Logistics"
+
+        def evaluate(self, script: str):
+            if "querySelectorAll('a[href]')" in script:
+                return [{"href": "/about", "text": "About"}]
+            return "Acme automates B2B freight and warehouse operations at scale."
+
+    def public_resolver(_host: str, _port):
+        return [(2, 1, 6, "", ("93.184.216.34", 0))]
+
+    text, skip_reason, links = _load_page_text(
+        SlowFakePage(),
+        "https://acme.example.com",
+        timeout_ms=60_000,
+        max_page_chars=3_500,
+        resolver_fn=public_resolver,
+    )
+
+    assert seen_goto == {
+        "url": "https://acme.example.com",
+        "wait_until": "commit",
+        "timeout": 60_000,
+    }
+    assert skip_reason is None
+    assert text is not None and "automates B2B freight" in text
+    assert links == [{"href": "/about", "text": "About"}]
 
 
 def test_one_failure_does_not_stop_other_collectors(monkeypatch) -> None:

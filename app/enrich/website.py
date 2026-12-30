@@ -5,6 +5,7 @@ Public pages only. Never attempts to log in or solve CAPTCHAs.
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from collections.abc import Callable
@@ -16,8 +17,10 @@ from app.domain import assert_public_host, normalize_domain
 from app.enrich import SignalResult, make_failed_result, make_ok_result, retry_with_backoff
 
 SOURCE = "website"
-DEFAULT_TIMEOUT_MS = 7_000
-DEFAULT_TOTAL_BUDGET_S = 15.0
+DEFAULT_NAV_TIMEOUT_S = 60.0
+DEFAULT_TOTAL_BUDGET_S = 90.0
+DEFAULT_BODY_WAIT_MS = 10_000
+DEFAULT_EVAL_TIMEOUT_MS = 15_000
 MIN_SUBPAGE_BUDGET_S = 1.5
 DEFAULT_MAX_PAGE_CHARS = 3_500
 DEFAULT_MAX_TOTAL_CHARS = 8_000
@@ -30,7 +33,7 @@ LOW_MEMORY_CHROMIUM_ARGS = (
     "--disable-extensions",
     "--disable-background-networking",
 )
-BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
+BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font", "stylesheet"})
 USER_AGENT = (
     "Mozilla/5.0 (compatible; CompanyIntelAgent/1.0; +https://example.com/bot)"
 )
@@ -39,6 +42,10 @@ _BLOCK_PATTERNS = re.compile(
     r"(verify you are human|captcha|attention required!?\s*\|\s*cloudflare|"
     r"just a moment\.\.\.|checking your browser|access denied)",
     re.IGNORECASE,
+)
+
+_WAIT_FOR_BODY_JS = (
+    "() => Boolean(document.body && (document.body.innerText || '').trim().length >= 50)"
 )
 
 _EXTRACT_VISIBLE_TEXT_JS = """
@@ -68,6 +75,27 @@ _DISCOVER_LINKS_JS = """
   })).slice(0, 200);
 }
 """
+
+
+def _read_positive_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def get_default_nav_timeout_ms() -> int:
+    """Return homepage/page navigation timeout in ms from WEBSITE_NAV_TIMEOUT_S."""
+    return int(_read_positive_float_env("WEBSITE_NAV_TIMEOUT_S", DEFAULT_NAV_TIMEOUT_S) * 1000)
+
+
+def get_default_total_budget_s() -> float:
+    """Return total per-company website time budget in seconds from WEBSITE_BUDGET_S."""
+    return _read_positive_float_env("WEBSITE_BUDGET_S", DEFAULT_TOTAL_BUDGET_S)
 
 
 def _clean_text(raw: str, max_chars: int) -> str:
@@ -131,7 +159,7 @@ def _discover_candidate_urls(
 
 
 def _block_heavy_resources(route: Any) -> None:
-    """Abort images, media, and fonts to keep Chromium memory low."""
+    """Abort images, media, fonts, and stylesheets to save memory and CPU."""
     try:
         if route.request.resource_type in BLOCKED_RESOURCE_TYPES:
             route.abort()
@@ -149,27 +177,56 @@ def _load_page_text(
     timeout_ms: int,
     max_page_chars: int,
     resolver_fn: Callable[..., list[Any]] | None = None,
+    body_wait_ms: int = DEFAULT_BODY_WAIT_MS,
 ) -> tuple[str | None, str | None, list[dict[str, str]]]:
-    """Visit a public URL and return (text, skip_reason, links)."""
-    response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+    """Visit a public URL with wait_until='commit' and return (text, skip_reason, links).
+
+    If navigation or the body-text wait times out, any visible text already present
+    on the page is kept and returned as a successful load.
+    """
+    nav_error: Exception | None = None
+    response: Any = None
+    try:
+        response = page.goto(url, wait_until="commit", timeout=timeout_ms)
+    except Exception as exc:
+        nav_error = exc
+
     if response is not None:
         final_url = getattr(response, "url", "")
         if final_url:
             assert_public_host(final_url, resolver=resolver_fn)
-        if response.status >= 400:
+        if getattr(response, "status", 0) >= 400:
             return None, f"HTTP {response.status}", []
+    elif nav_error is not None:
+        current_url = str(getattr(page, "url", "") or "")
+        if current_url.startswith(("http://", "https://")):
+            assert_public_host(current_url, resolver=resolver_fn)
+
+    if nav_error is None and hasattr(page, "wait_for_function"):
+        wait_ms = max(1_000, min(body_wait_ms, timeout_ms))
+        with suppress(Exception):
+            page.wait_for_function(_WAIT_FOR_BODY_JS, timeout=wait_ms)
 
     try:
         title = page.title() or ""
     except Exception:
         title = ""
 
-    raw_text = str(page.evaluate(_EXTRACT_VISIBLE_TEXT_JS) or "")
+    raw_text = ""
+    try:
+        raw_text = str(page.evaluate(_EXTRACT_VISIBLE_TEXT_JS) or "")
+    except Exception as exc:
+        if nav_error is not None:
+            return None, f"{type(nav_error).__name__}: {nav_error}", []
+        return None, f"{type(exc).__name__}: {exc}", []
+
     if _looks_blocked(title, raw_text):
         return None, "Blocked by challenge/CAPTCHA or access gate", []
 
     cleaned = _clean_text(raw_text, max_page_chars)
     if len(cleaned) < 20:
+        if nav_error is not None:
+            return None, f"{type(nav_error).__name__}: {nav_error}", []
         return None, "Insufficient visible text", []
 
     try:
@@ -269,7 +326,7 @@ def _scrape_with_browser(
     page: Any = None
     try:
         page = context.new_page()
-        page.set_default_timeout(timeout_ms)
+        page.set_default_timeout(min(timeout_ms, DEFAULT_EVAL_TIMEOUT_MS))
         with suppress(Exception):
             page.route("**/*", _block_heavy_resources)
 
@@ -344,8 +401,8 @@ def _scrape_with_playwright(
 def fetch_website(
     website_or_domain: str,
     *,
-    timeout_ms: int = DEFAULT_TIMEOUT_MS,
-    total_budget_s: float = DEFAULT_TOTAL_BUDGET_S,
+    timeout_ms: int | None = None,
+    total_budget_s: float | None = None,
     retries: int = 1,
     backoff_seconds: float = 0.5,
     max_page_chars: int = DEFAULT_MAX_PAGE_CHARS,
@@ -357,8 +414,15 @@ def fetch_website(
     clock: Callable[[], float] = time.monotonic,
 ) -> SignalResult:
     """Render public company pages with Playwright within a total time budget."""
+    resolved_timeout_ms = (
+        timeout_ms if timeout_ms is not None else get_default_nav_timeout_ms()
+    )
+    resolved_budget_s = (
+        total_budget_s if total_budget_s is not None else get_default_total_budget_s()
+    )
+
     started = clock()
-    deadline = started + total_budget_s
+    deadline = started + resolved_budget_s
 
     def _elapsed_ms() -> int:
         return int((clock() - started) * 1000)
@@ -383,7 +447,7 @@ def fetch_website(
         if remaining_s <= 0:
             raise TimeoutError("Website time budget exhausted")
         kwargs: dict[str, Any] = {
-            "timeout_ms": min(timeout_ms, max(1_000, int(remaining_s * 1000))),
+            "timeout_ms": min(resolved_timeout_ms, max(1_000, int(remaining_s * 1000))),
             "total_budget_s": remaining_s,
             "max_page_chars": max_page_chars,
             "max_total_chars": max_total_chars,
