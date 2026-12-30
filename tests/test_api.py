@@ -335,3 +335,80 @@ def test_startup_keeps_recent_gha_run_and_expires_old_runs() -> None:
     assert old_run.json()["status"] == "failed"
     assert "30 minutes" in (old_run.json()["error"] or "")
     assert old_queued.json()["status"] == "failed"
+
+
+def test_latest_verdict_per_company_keeps_history() -> None:
+    sf = _make_session_factory()
+    base = utcnow() - timedelta(hours=3)
+    with sf() as session:
+        c1 = upsert_company(session, name="Acme", website="https://acme.io")
+        c2 = upsert_company(session, name="Beta", website="https://beta.io")
+        session.add_all(
+            [
+                Verdict(
+                    run_id="r1",
+                    company_id=c1.id,
+                    fit="no",
+                    confidence=0.2,
+                    evidence=[{"claim": "Old claim 1", "source": "website"}],
+                    follow_up_question="Q1?",
+                    signals_succeeded=1,
+                    created_at=base,
+                ),
+                Verdict(
+                    run_id="r2",
+                    company_id=c1.id,
+                    fit="maybe",
+                    confidence=0.5,
+                    evidence=[{"claim": "Old claim 2", "source": "website"}],
+                    follow_up_question="Q2?",
+                    signals_succeeded=2,
+                    created_at=base + timedelta(hours=1),
+                ),
+                Verdict(
+                    run_id="r3",
+                    company_id=c2.id,
+                    fit="maybe",
+                    confidence=0.6,
+                    evidence=[{"claim": "Beta claim", "source": "news"}],
+                    follow_up_question="Beta Q?",
+                    signals_succeeded=2,
+                    created_at=base + timedelta(hours=2),
+                ),
+                Verdict(
+                    run_id="r4",
+                    company_id=c1.id,
+                    fit="yes",
+                    confidence=0.92,
+                    evidence=[{"claim": "Newest Acme claim", "source": "website"}],
+                    follow_up_question="Newest Q?",
+                    signals_succeeded=3,
+                    created_at=base + timedelta(hours=3),
+                ),
+            ]
+        )
+        session.commit()
+
+    app = create_app(session_factory=sf)
+    with TestClient(app) as client:
+        api_resp = client.get("/results")
+        dash_resp = client.get("/")
+
+    assert api_resp.status_code == 200
+    body = api_resp.json()
+    assert body["count"] == 2
+    assert [r["company"] for r in body["results"]] == ["Acme", "Beta"]
+    assert body["results"][0]["run_id"] == "r4"
+    assert body["results"][0]["fit"] == "yes"
+    assert body["results"][0]["confidence"] == 0.92
+
+    assert dash_resp.status_code == 200
+    assert dash_resp.text.count("<div class='muted'>acme.io</div>") == 1
+    assert dash_resp.text.count("<div class='muted'>beta.io</div>") == 1
+    assert "Newest Acme claim" in dash_resp.text
+    assert "Old claim 1" not in dash_resp.text
+    assert "Old claim 2" not in dash_resp.text
+
+    # Older verdicts remain preserved in the database as history.
+    with sf() as session:
+        assert session.query(Verdict).filter(Verdict.company_id == c1.id).count() == 3

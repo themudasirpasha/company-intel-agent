@@ -27,7 +27,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import HTMLResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings, get_settings
@@ -385,9 +385,23 @@ def create_app(
     def _fetch_latest_results(limit: int) -> list[dict[str, Any]]:
         sf = get_session_factory()
         with sf() as session:
+            ranked = (
+                select(
+                    Verdict.id.label("verdict_id"),
+                    func.row_number()
+                    .over(
+                        partition_by=Verdict.company_id,
+                        order_by=(Verdict.created_at.desc(), Verdict.id.desc()),
+                    )
+                    .label("rn"),
+                )
+                .subquery()
+            )
             stmt = (
                 select(Verdict, Company)
+                .join(ranked, Verdict.id == ranked.c.verdict_id)
                 .join(Company, Verdict.company_id == Company.id)
+                .where(ranked.c.rn == 1)
                 .order_by(Verdict.created_at.desc(), Verdict.id.desc())
                 .limit(limit)
             )
